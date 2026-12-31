@@ -21,19 +21,23 @@ def clean_bullet(text):
         return ""
     return text.replace("✓", "").replace("✔", "").replace("☑", "").strip()
 
-def trim_white(img, tol=15):
+def trim_white(img, tol=15, pad=45):
     bg = Image.new(img.mode, img.size, (255, 255, 255, 255))
     diff = ImageChops.difference(img.convert("RGB"), bg.convert("RGB"))
     diff = ImageChops.add(diff, diff, 2.0, -tol)
     bbox = diff.getbbox()
     if bbox:
-        return img.crop(bbox)
+        left = max(0, bbox[0] - pad)
+        top = max(0, bbox[1] - pad)
+        right = min(img.width, bbox[2] + pad)
+        bottom = min(img.height, bbox[3] + pad)
+        return img.crop((left, top, right, bottom))
     return img
 
-def feather_edges(img, margin=35):
+def feather_edges(img, margin=28):
     img = img.convert("RGBA")
     w, h = img.size
-    margin = min(margin, w // 4, h // 4)
+    margin = min(margin, w // 6, h // 6)
     if margin <= 0:
         return img
 
@@ -102,13 +106,13 @@ def generate():
     if image_url:
         resp = requests.get(image_url, timeout=15)
         product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-        product = trim_white(product)
+        product = trim_white(product, tol=15, pad=45)
         max_w = int(W * 0.72)
         max_h = int(H * 0.36)
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
-        product = feather_edges(product, margin=35)
+        product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
         py = int(H * 0.36) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
