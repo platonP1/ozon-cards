@@ -107,14 +107,14 @@ def generate():
         resp = requests.get(image_url, timeout=15)
         product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
         product = trim_white(product, tol=15, pad=45)
-        max_w = int(W * 0.72)
-        max_h = int(H * 0.36)
+        max_w = int(W * 0.82)
+        max_h = int(H * 0.41)
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
-        py = int(H * 0.36) + (max_h - product.height) // 2
+        py = int(H * 0.41) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
 
     f_title = load_font(FONT_BOLD, int(W * 0.068))
