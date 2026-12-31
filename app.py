@@ -43,38 +43,40 @@ def generate():
     if image_url:
         resp = requests.get(image_url, timeout=15)
         product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-        max_w = int(W * 0.72)
-        max_h = int(H * 0.45)
-        product.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+        max_w = int(W * 0.90)
+        max_h = int(H * 0.46)
+        ratio = min(max_w / product.width, max_h / product.height)
+        new_size = (int(product.width * ratio), int(product.height * ratio))
+        product = product.resize(new_size, Image.Resampling.LANCZOS)
         px = (W - product.width) // 2
-        py = int(H * 0.30) + (max_h - product.height) // 2
+        py = int(H * 0.32) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
 
-    f_title = load_font(FONT_BOLD, int(W * 0.056))
-    f_sub = load_font(FONT_REG, int(W * 0.033))
-    f_bullet = load_font(FONT_BOLD, int(W * 0.028))
+    f_title = load_font(FONT_BOLD, int(W * 0.068))
+    f_sub = load_font(FONT_REG, int(W * 0.044))
+    f_bullet = load_font(FONT_BOLD, int(W * 0.040))
 
     margin_x = int(W * 0.075)
 
-    title_lines = textwrap.wrap(title, width=18)
+    title_lines = textwrap.wrap(title, width=16)
     y_text = int(H * 0.165)
-    line_step = int(W * 0.065)
+    line_step = int(W * 0.075)
     for line in title_lines[:2]:
-        draw.text((margin_x, y_text), line, font=f_title, fill=(15, 15, 15))
+        draw.text((margin_x, y_text), line, font=f_title, fill=(20, 20, 20))
         y_text += line_step
 
-    draw.text((margin_x, y_text + int(H * 0.008)), subtitle, font=f_sub, fill=(80, 80, 80))
+    draw.text((margin_x, y_text + int(H * 0.008)), subtitle, font=f_sub, fill=(40, 40, 40))
 
-    icon_size = int(W * 0.030)
+    icon_size = int(W * 0.046)
     try:
         check_icon = Image.open(CHECK_ICON_PATH).convert("RGBA").resize((icon_size, icon_size))
     except Exception:
         check_icon = None
 
-    col1_x = margin_x
-    col2_x = int(W * 0.52)
-    row1_y = int(H * 0.80)
-    row2_y = int(H * 0.875)
+    col1_x = int(W * 0.08)
+    col2_x = int(W * 0.50)
+    row1_y = int(H * 0.805)
+    row2_y = int(H * 0.885)
 
     positions = [
         (col1_x, row1_y),
@@ -87,15 +89,15 @@ def generate():
         if not text:
             continue
         if check_icon:
-            base.paste(check_icon, (x, y + int(icon_size * 0.12)), check_icon)
-            tx = x + int(icon_size * 1.35)
+            base.paste(check_icon, (x, y + int(icon_size * 0.05)), check_icon)
+            tx = x + int(icon_size * 1.30)
         else:
             tx = x
-        wrapped = textwrap.wrap(text, width=18)
+        wrapped = textwrap.wrap(text, width=15)
         ty = y
         for line in wrapped[:2]:
             draw.text((tx, ty), line, font=f_bullet, fill=(20, 20, 20))
-            ty += int(W * 0.034)
+            ty += int(W * 0.046)
 
     out = io.BytesIO()
     base.convert("RGB").save(out, format="PNG", quality=95)
