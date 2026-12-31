@@ -1,7 +1,7 @@
 import io
 import requests
 from flask import Flask, request, send_file
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageChops
 
 app = Flask(__name__)
 
@@ -20,6 +20,15 @@ def clean_bullet(text):
     if not text:
         return ""
     return text.replace("✓", "").replace("✔", "").replace("☑", "").strip()
+
+def trim_white(img, tol=15):
+    bg = Image.new(img.mode, img.size, (255, 255, 255, 255))
+    diff = ImageChops.difference(img.convert("RGB"), bg.convert("RGB"))
+    diff = ImageChops.add(diff, diff, 2.0, -tol)
+    bbox = diff.getbbox()
+    if bbox:
+        return img.crop(bbox)
+    return img
 
 def wrap_text_px(draw, text, font, max_width):
     words = text.split()
@@ -70,6 +79,7 @@ def generate():
     if image_url:
         resp = requests.get(image_url, timeout=15)
         product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        product = trim_white(product)
         max_w = int(W * 0.88)
         max_h = int(H * 0.45)
         ratio = min(max_w / product.width, max_h / product.height)
@@ -112,7 +122,6 @@ def generate():
 
     base_bullet_size = int(W * 0.039)
     max_text_w = int(W * 0.345)
-
     for (x, y), text in zip(positions, bullets):
         if not text:
             continue
@@ -127,6 +136,10 @@ def generate():
         for line in wrapped:
             draw.text((tx, ty), line, font=f_bullet, fill=(20, 20, 20))
             ty += step
+
+    crop_px = 4
+    base = base.crop((crop_px, crop_px, W - crop_px, H - crop_px))
+    base = base.resize((1200, 1600), Image.Resampling.LANCZOS)
 
     out = io.BytesIO()
     base.convert("RGB").save(out, format="PNG", quality=95)
