@@ -122,7 +122,7 @@ def generate():
         else:
             tx = x
         f_bullet, wrapped, used_size = fit_bullet_font_and_lines(draw, text, FONT_BOLD, base_bullet_size, max_text_w)
-ty = y
+        ty = y
         step = int(used_size * 1.18)
         for line in wrapped:
             draw.text((tx, ty), line, font=f_bullet, fill=(20, 20, 20))
