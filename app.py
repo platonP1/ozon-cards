@@ -30,6 +30,29 @@ def trim_white(img, tol=15):
         return img.crop(bbox)
     return img
 
+def feather_edges(img, margin=35):
+    img = img.convert("RGBA")
+    w, h = img.size
+    margin = min(margin, w // 4, h // 4)
+    if margin <= 0:
+        return img
+
+    mask = Image.new("L", (w, h), 255)
+    for x in range(margin):
+        alpha = int(255 * (x / margin))
+        ImageDraw.Draw(mask).line([(x, 0), (x, h)], fill=alpha)
+        ImageDraw.Draw(mask).line([(w - 1 - x, 0), (w - 1 - x, h)], fill=alpha)
+
+    mask_y = Image.new("L", (w, h), 255)
+    for y in range(margin):
+        alpha = int(255 * (y / margin))
+        ImageDraw.Draw(mask_y).line([(0, y), (w, y)], fill=alpha)
+        ImageDraw.Draw(mask_y).line([(0, h - 1 - y), (w, h - 1 - y)], fill=alpha)
+
+    final_mask = ImageChops.multiply(mask, mask_y)
+    img.putalpha(final_mask)
+    return img
+
 def wrap_text_px(draw, text, font, max_width):
     words = text.split()
     lines = []
@@ -85,6 +108,7 @@ def generate():
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
+        product = feather_edges(product, margin=35)
         px = (W - product.width) // 2
         py = int(H * 0.36) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
@@ -122,6 +146,7 @@ def generate():
 
     base_bullet_size = int(W * 0.039)
     max_text_w = int(W * 0.345)
+
     for (x, y), text in zip(positions, bullets):
         if not text:
             continue
