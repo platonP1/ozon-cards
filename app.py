@@ -1,5 +1,4 @@
 import io
-import textwrap
 import requests
 from flask import Flask, request, send_file
 from PIL import Image, ImageDraw, ImageFont
@@ -22,6 +21,34 @@ def clean_bullet(text):
         return ""
     return text.replace("✓", "").replace("✔", "").replace("☑", "").strip()
 
+def wrap_text_px(draw, text, font, max_width):
+    words = text.split()
+    lines = []
+    current = ""
+    for word in words:
+        test = f"{current} {word}".strip()
+        if draw.textlength(test, font=font) <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
+    size = base_size
+    min_size = int(base_size * 0.72)
+    while size >= min_size:
+        font = load_font(font_path, size)
+        lines = wrap_text_px(draw, text, font, max_width)
+        if len(lines) <= 2 and all(draw.textlength(line, font=font) <= max_width for line in lines):
+            return font, lines, size
+        size -= 2
+    font = load_font(font_path, min_size)
+    return font, wrap_text_px(draw, text, font, max_width)[:2], min_size
+
 @app.route("/generate", methods=["POST"])
 def generate():
     data = request.json or {}
@@ -43,24 +70,22 @@ def generate():
     if image_url:
         resp = requests.get(image_url, timeout=15)
         product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-        max_w = int(W * 0.90)
-        max_h = int(H * 0.46)
+        max_w = int(W * 0.88)
+        max_h = int(H * 0.45)
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
         px = (W - product.width) // 2
-        py = int(H * 0.32) + (max_h - product.height) // 2
+        py = int(H * 0.27) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
 
     f_title = load_font(FONT_BOLD, int(W * 0.068))
     f_sub = load_font(FONT_REG, int(W * 0.044))
-    f_bullet = load_font(FONT_BOLD, int(W * 0.040))
-
     margin_x = int(W * 0.075)
 
-    title_lines = textwrap.wrap(title, width=16)
-    y_text = int(H * 0.165)
-    line_step = int(W * 0.075)
+    title_lines = wrap_text_px(draw, title, f_title, int(W * 0.85))
+    y_text = int(H * 0.155)
+    line_step = int(W * 0.074)
     for line in title_lines[:2]:
         draw.text((margin_x, y_text), line, font=f_title, fill=(20, 20, 20))
         y_text += line_step
@@ -73,10 +98,10 @@ def generate():
     except Exception:
         check_icon = None
 
-    col1_x = int(W * 0.08)
-    col2_x = int(W * 0.50)
-    row1_y = int(H * 0.805)
-    row2_y = int(H * 0.885)
+    col1_x = int(W * 0.075)
+    col2_x = int(W * 0.515)
+    row1_y = int(H * 0.765)
+    row2_y = int(H * 0.855)
 
     positions = [
         (col1_x, row1_y),
@@ -85,19 +110,23 @@ def generate():
         (col2_x, row2_y),
     ]
 
+    base_bullet_size = int(W * 0.039)
+    max_text_w = int(W * 0.345)
+
     for (x, y), text in zip(positions, bullets):
         if not text:
             continue
         if check_icon:
-            base.paste(check_icon, (x, y + int(icon_size * 0.05)), check_icon)
-            tx = x + int(icon_size * 1.30)
+            base.paste(check_icon, (x, y + int(icon_size * 0.06)), check_icon)
+            tx = x + int(icon_size * 1.28)
         else:
             tx = x
-        wrapped = textwrap.wrap(text, width=15)
-        ty = y
-        for line in wrapped[:2]:
+        f_bullet, wrapped, used_size = fit_bullet_font_and_lines(draw, text, FONT_BOLD, base_bullet_size, max_text_w)
+ty = y
+        step = int(used_size * 1.18)
+        for line in wrapped:
             draw.text((tx, ty), line, font=f_bullet, fill=(20, 20, 20))
-            ty += int(W * 0.046)
+            ty += step
 
     out = io.BytesIO()
     base.convert("RGB").save(out, format="PNG", quality=95)
