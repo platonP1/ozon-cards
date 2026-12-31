@@ -114,7 +114,7 @@ def generate():
         product = product.resize(new_size, Image.Resampling.LANCZOS)
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
-        py = int(H * 0.315) + (max_h - product.height) // 2
+        py = int(H * 0.35) + (max_h - product.height) // 2
         base.paste(product, (px, py), product)
 
     f_title = load_font(FONT_BOLD, int(W * 0.068))
