@@ -84,13 +84,13 @@ def generate():
     margin_x = int(W * 0.075)
 
     title_lines = wrap_text_px(draw, title, f_title, int(W * 0.85))
-    y_text = int(H * 0.155)
+    y_text = int(H * 0.185)
     line_step = int(W * 0.074)
     for line in title_lines[:2]:
-        draw.text((margin_x, y_text), line, font=f_title, fill=(20, 20, 20))
+        draw.text((margin_x, y_text), line, font=f_title, fill=(20, 20, 20), anchor="la")
         y_text += line_step
 
-    draw.text((margin_x, y_text + int(H * 0.008)), subtitle, font=f_sub, fill=(40, 40, 40))
+    draw.text((margin_x + 3, y_text + int(H * 0.008)), subtitle, font=f_sub, fill=(40, 40, 40), anchor="la")
 
     icon_size = int(W * 0.046)
     try:
