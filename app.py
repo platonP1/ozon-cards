@@ -89,17 +89,41 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
 def generate():
     data = request.json or {}
     image_url = data.get("image_url")
-    title = data.get("title", "").upper().strip()
-    subtitle = data.get("subtitle", "").strip()
-    badge = f"Комплект: {data.get('badge', '1 шт.').strip()}"
+    raw_text = data.get("raw_text", "").strip()
+
+    if raw_text:
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        template_id = lines[0] if len(lines) > 0 else "1"
+        title       = lines[1].upper() if len(lines) > 1 else ""
+        subtitle    = lines[2] if len(lines) > 2 else ""
+        b1          = lines[3] if len(lines) > 3 else ""
+        b2          = lines[4] if len(lines) > 4 else ""
+        b3          = lines[5] if len(lines) > 5 else ""
+        badge_raw   = lines[6] if len(lines) > 6 else "1 шт."
+        badge       = badge_raw if badge_raw.lower().startswith("комплект") else f"Комплект: {badge_raw}"
+    else:
+        template_id = str(data.get("template_id", "1")).strip()
+        title       = data.get("title", "").upper().strip()
+        subtitle    = data.get("subtitle", "").strip()
+        b1          = data.get("bullet_1", "")
+        b2          = data.get("bullet_2", "")
+        b3          = data.get("bullet_3", "")
+        badge       = f"Комплект: {data.get('badge', '1 шт.').strip()}"
+
     bullets = [
-        clean_bullet(data.get("bullet_1", "")),
-        clean_bullet(data.get("bullet_2", "")),
-        clean_bullet(data.get("bullet_3", "")),
+        clean_bullet(b1),
+        clean_bullet(b2),
+        clean_bullet(b3),
         badge
     ]
 
-    base = Image.open(TEMPLATE_PATH).convert("RGBA")
+    if template_id == "1":
+        base = Image.open(TEMPLATE_PATH).convert("RGBA")
+    elif template_id == "2":
+        # Когда добавишь второй шаблон, просто замени имя файла ниже
+        base = Image.open(TEMPLATE_PATH).convert("RGBA")
+    else:
+        base = Image.open(TEMPLATE_PATH).convert("RGBA")
     W, H = base.size
     draw = ImageDraw.Draw(base)
 
