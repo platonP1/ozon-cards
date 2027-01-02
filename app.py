@@ -1,6 +1,7 @@
 import io
 import os
 import time
+import base64
 import threading
 import requests
 from flask import Flask, request, send_file
@@ -10,6 +11,7 @@ app = Flask(__name__)
 
 # Настройки из переменных окружения на Render
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 TEMPLATE_PATH = "template.jpg"
@@ -18,8 +20,17 @@ CHECK_ICON_PATH = "check.png"
 FONT_BOLD = "font_bold.ttf"
 FONT_REG = "font_regular.ttf"
 
+# Промпт для обработки товара нейросетью (убирает всё лишнее + эффект 3D-печати)
+IMAGE_EDIT_PROMPT = (
+    "Extract ONLY the main physical product from this image and remove everything else "
+    "(remove phone screenshot UI, black bars, text, buttons, thumbnails, and original background). "
+    "Place the isolated product centered on a pure solid white studio background (#FFFFFF) with a very soft natural contact shadow underneath. "
+    "Give the product surfaces a clean, realistic, sharp 3D-printed FDM plastic texture with fine, subtle horizontal layer lines. "
+    "Keep the exact shape, proportions, colors, and viewing angle of the product. High clarity, studio product photography."
+)
+
 # Память для альбомов:
-# {media_group_id: {"raw_text": str, "template_id": str, "notified": bool, "ts": float}}
+# {media_group_id: {"raw_text": str, "notified": bool, "ts": float}}
 MEDIA_GROUPS = {}
 MEDIA_GROUPS_LOCK = threading.Lock()
 MEDIA_GROUP_TTL = 300  # 5 минут
@@ -112,6 +123,47 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
         size -= 2
     font = load_font(font_path, min_size)
     return font, wrap_text_px(draw, text, font, max_width)[:2], min_size
+
+
+def process_image_with_openai(image_bytes):
+    """Отправляет фото в OpenAI Images Edit API: вырезает товар на белый фон и добавляет эффект 3D-печати."""
+    if not OPENAI_API_KEY:
+        return image_bytes
+
+    # Пересохраняем в PNG, чтобы OpenAI гарантированно принял формат
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    png_buf.seek(0)
+
+    headers = {
+        "Authorization": f"Bearer {OPENAI_API_KEY}"
+    }
+    files = {
+        "image": ("product.png", png_buf, "image/png")
+    }
+    data = {
+        "model": "gpt-image-1",
+        "prompt": IMAGE_EDIT_PROMPT,
+        "size": "1024x1024",
+    }
+
+    resp = requests.post(
+        "https://api.openai.com/v1/images/edits",
+        headers=headers,
+        files=files,
+        data=data,
+        timeout=90,
+    )
+    resp.raise_for_status()
+    res_json = resp.json()
+    item = res_json["data"][0]
+
+    if "b64_json" in item:
+        return base64.b64decode(item["b64_json"])
+    elif "url" in item:
+        return requests.get(item["url"], timeout=30).content
+    return image_bytes
 
 
 def render_card(image_bytes, raw_text="", template_id_override=None, data_override=None):
@@ -273,7 +325,6 @@ def process_telegram_photo(chat_id, file_id, caption, media_group_id):
 
         if media_group_id:
             if raw_text:
-                # Это первая фотка с подписью (например, "2") — запоминаем сразу
                 with MEDIA_GROUPS_LOCK:
                     info = MEDIA_GROUPS.get(media_group_id, {"notified": False})
                     if not info["notified"]:
@@ -283,7 +334,6 @@ def process_telegram_photo(chat_id, file_id, caption, media_group_id):
                     info["ts"] = time.time()
                     MEDIA_GROUPS[media_group_id] = info
             else:
-                # Фотка без подписи: ждём до 1.5 сек, вдруг первая фотка ещё не успела записаться
                 for _ in range(15):
                     with MEDIA_GROUPS_LOCK:
                         info = MEDIA_GROUPS.get(media_group_id)
@@ -292,15 +342,19 @@ def process_telegram_photo(chat_id, file_id, caption, media_group_id):
                             break
                     time.sleep(0.1)
         else:
-            # Обычная одиночная фотка
             should_notify = True
 
-        # Уведомление шлётся СТРОГО 1 РАЗ на весь альбом или на 1 фотку
         if should_notify:
             tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
 
-        image_bytes = tg_download_file(file_id)
-        card_buf = render_card(image_bytes, raw_text=raw_text)
+        # 1. Скачиваем фото из Telegram
+        raw_image_bytes = tg_download_file(file_id)
+
+        # 2. Прогоняем через OpenAI (вырезает товар + белый фон + слои 3D-печати)
+        processed_bytes = process_image_with_openai(raw_image_bytes)
+
+        # 3. Вставляем в нужный шаблон и отправляем обратно
+        card_buf = render_card(processed_bytes, raw_text=raw_text)
         tg_send_photo(chat_id, card_buf)
     except Exception as e:
         tg_send_message(chat_id, f"Ошибка при генерации: {e}")
@@ -319,12 +373,10 @@ def telegram_webhook():
     photos = msg.get("photo")
 
     if chat_id and photos:
-        # Берём самое большое фото из массива Telegram
         file_id = photos[-1]["file_id"]
         caption = msg.get("caption") or ""
         media_group_id = str(msg.get("media_group_id") or "").strip()
 
-        # Запускаем в фоне, чтобы Telegram мгновенно получил 200 OK
         threading.Thread(
             target=process_telegram_photo,
             args=(chat_id, file_id, caption, media_group_id),
