@@ -117,15 +117,15 @@ def generate():
         badge
     ]
 
-    if template_id == "2":
-    base = Image.open("template_2.jpg").convert("RGBA")
-else:
-    base = Image.open(TEMPLATE_PATH).convert("RGBA")
+  if template_id == "2":
+        base = Image.open("template_2.jpg").convert("RGBA")
+    else:
+        base = Image.open(TEMPLATE_PATH).convert("RGBA")
 
-W, H = base.size
-draw = ImageDraw.Draw(base)
+    W, H = base.size
+    draw = ImageDraw.Draw(base)
 
-if image_url:
+    if image_url:
     resp = requests.get(image_url, timeout=15)
     product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
     product = trim_white(product, tol=15, pad=45)
