@@ -117,30 +117,44 @@ def generate():
         badge
     ]
 
-    if template_id == "1":
-        base = Image.open(TEMPLATE_PATH).convert("RGBA")
-    elif template_id == "2":
-        # Когда добавишь второй шаблон, просто замени имя файла ниже
-        base = Image.open(TEMPLATE_PATH).convert("RGBA")
-    else:
-        base = Image.open(TEMPLATE_PATH).convert("RGBA")
-    W, H = base.size
-    draw = ImageDraw.Draw(base)
+    if template_id == "2":
+    base = Image.open("template_2.jpg").convert("RGBA")
+else:
+    base = Image.open(TEMPLATE_PATH).convert("RGBA")
 
-    if image_url:
-        resp = requests.get(image_url, timeout=15)
-        product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-        product = trim_white(product, tol=15, pad=45)
+W, H = base.size
+draw = ImageDraw.Draw(base)
+
+if image_url:
+    resp = requests.get(image_url, timeout=15)
+    product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+    product = trim_white(product, tol=15, pad=45)
+
+    if template_id == "2":
+        # Шаблон 2: крупно по центру на всю рамку
+        max_w = int(W * 0.80)
+        max_h = int(H * 0.80)
+    else:
+        # Шаблон 1: как было раньше
         max_w = int(W * 0.82)
         max_h = int(H * 0.41)
-        ratio = min(max_w / product.width, max_h / product.height)
-        new_size = (int(product.width * ratio), int(product.height * ratio))
-        product = product.resize(new_size, Image.Resampling.LANCZOS)
-        product = feather_edges(product, margin=28)
-        px = (W - product.width) // 2
-        py = int(H * 0.35) + (max_h - product.height) // 2
-        base.paste(product, (px, py), product)
 
+    ratio = min(max_w / product.width, max_h / product.height)
+    new_size = (int(product.width * ratio), int(product.height * ratio))
+    product = product.resize(new_size, Image.Resampling.LANCZOS)
+    product = feather_edges(product, margin=28)
+  px = (W - product.width) // 2
+    if template_id == "2":
+        py = (H - product.height) // 2
+    else:
+        py = int(H * 0.35) + (max_h - product.height) // 2
+    base.paste(product, (px, py), product)
+
+if template_id == "2":
+    buf = io.BytesIO()
+    base.convert("RGB").save(buf, format="JPEG", quality=95)
+    buf.seek(0)
+    return send_file(buf, mimetype="image/jpeg")
     f_title = load_font(FONT_BOLD, int(W * 0.068))
     f_sub = load_font(FONT_REG, int(W * 0.044))
     margin_x = int(W * 0.075)
