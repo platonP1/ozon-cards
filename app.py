@@ -6,9 +6,11 @@ from PIL import Image, ImageDraw, ImageFont, ImageChops
 app = Flask(__name__)
 
 TEMPLATE_PATH = "template.jpg"
+TEMPLATE_2_PATH = "template_2.jpg"
 CHECK_ICON_PATH = "check.png"
 FONT_BOLD = "font_bold.ttf"
 FONT_REG = "font_regular.ttf"
+
 
 def load_font(path, size):
     try:
@@ -16,10 +18,12 @@ def load_font(path, size):
     except Exception:
         return ImageFont.load_default()
 
+
 def clean_bullet(text):
     if not text:
         return ""
     return text.replace("✓", "").replace("✔", "").replace("☑", "").strip()
+
 
 def trim_white(img, tol=15, pad=45):
     bg = Image.new(img.mode, img.size, (255, 255, 255, 255))
@@ -33,6 +37,7 @@ def trim_white(img, tol=15, pad=45):
         bottom = min(img.height, bbox[3] + pad)
         return img.crop((left, top, right, bottom))
     return img
+
 
 def feather_edges(img, margin=28):
     img = img.convert("RGBA")
@@ -57,6 +62,7 @@ def feather_edges(img, margin=28):
     img.putalpha(final_mask)
     return img
 
+
 def wrap_text_px(draw, text, font, max_width):
     words = text.split()
     lines = []
@@ -73,6 +79,7 @@ def wrap_text_px(draw, text, font, max_width):
         lines.append(current)
     return lines
 
+
 def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
     size = base_size
     min_size = int(base_size * 0.72)
@@ -84,6 +91,7 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
         size -= 2
     font = load_font(font_path, min_size)
     return font, wrap_text_px(draw, text, font, max_width)[:2], min_size
+
 
 @app.route("/generate", methods=["POST"])
 def generate():
@@ -114,11 +122,11 @@ def generate():
         clean_bullet(b1),
         clean_bullet(b2),
         clean_bullet(b3),
-badge
+        badge,
     ]
 
-if template_id == "2":
-        base = Image.open("template_2.jpg").convert("RGBA")
+    if template_id == "2":
+        base = Image.open(TEMPLATE_2_PATH).convert("RGBA")
     else:
         base = Image.open(TEMPLATE_PATH).convert("RGBA")
 
@@ -144,17 +152,23 @@ if template_id == "2":
         product = product.resize(new_size, Image.Resampling.LANCZOS)
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
+
         if template_id == "2":
             py = (H - product.height) // 2
         else:
             py = int(H * 0.35) + (max_h - product.height) // 2
+
         base.paste(product, (px, py), product)
 
     if template_id == "2":
+        crop_px = 4
+        base = base.crop((crop_px, crop_px, W - crop_px, H - crop_px))
+        base = base.resize((1200, 1600), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        base.convert("RGB").save(buf, format="JPEG", quality=95)
+        base.convert("RGB").save(buf, format="PNG", quality=95)
         buf.seek(0)
-        return send_file(buf, mimetype="image/jpeg")
+        return send_file(buf, mimetype="image/png", download_name="card.png")
+
     f_title = load_font(FONT_BOLD, int(W * 0.068))
     f_sub = load_font(FONT_REG, int(W * 0.044))
     margin_x = int(W * 0.075)
@@ -212,6 +226,7 @@ if template_id == "2":
     base.convert("RGB").save(out, format="PNG", quality=95)
     out.seek(0)
     return send_file(out, mimetype="image/png", download_name="card.png")
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=10000)
