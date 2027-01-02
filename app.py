@@ -1,8 +1,10 @@
 import io
 import os
+import json
 import time
 import base64
 import threading
+from datetime import datetime
 import requests
 from flask import Flask, request, send_file
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
@@ -13,6 +15,10 @@ app = Flask(__name__)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+# Настройки вечной статистики (Google Таблица)
+STATS_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwsBj-q7sQz-AgMieoEQE_0z8JUF-h_4CCCv8zSi3vqKNZQAxLTQYKY6lP-4axPSmiH/exec"
+PRICE_PER_CARD_RUB = 2.50
 
 TEMPLATE_PATH = "template.jpg"
 TEMPLATE_2_PATH = "template_2.jpg"
@@ -29,8 +35,7 @@ IMAGE_EDIT_PROMPT = (
     "Keep the exact shape, proportions, colors, and viewing angle of the product. High clarity, studio product photography."
 )
 
-# Память для альбомов:
-# {media_group_id: {"raw_text": str, "notified": bool, "ts": float}}
+# Память для альбомов
 MEDIA_GROUPS = {}
 MEDIA_GROUPS_LOCK = threading.Lock()
 MEDIA_GROUP_TTL = 300  # 5 минут
@@ -125,13 +130,53 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
     return font, wrap_text_px(draw, text, font, max_width)[:2], min_size
 
 
+# ---------- Статистика (Google Таблица) ----------
+
+def record_stat(count=1):
+    """Записывает количество сгенерированных карточек в Google Таблицу."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        requests.post(
+            STATS_WEBHOOK_URL,
+            json={"date": today, "count": count},
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def get_stats_text():
+    """Читает статистику из Google Таблицы и формирует текст для /stats."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    month = datetime.now().strftime("%Y-%m")
+    data = {}
+    try:
+        resp = requests.get(STATS_WEBHOOK_URL, timeout=15)
+        if resp.ok:
+            data = resp.json()
+    except Exception:
+        return "⚠️ Не удалось получить статистику из таблицы, попробуй чуть позже."
+
+    today_count = data.get(today, 0)
+    month_count = sum(v for k, v in data.items() if k.startswith(month))
+    total_count = sum(data.values())
+
+    return (
+        "📊 <b>Статистика генераций</b>\n\n"
+        f"• Сегодня: <b>{today_count}</b> шт. (~{today_count * PRICE_PER_CARD_RUB:.2f} ₽)\n"
+        f"• За месяц: <b>{month_count}</b> шт. (~{month_count * PRICE_PER_CARD_RUB:.2f} ₽)\n"
+        f"• Всего: <b>{total_count}</b> шт. (~{total_count * PRICE_PER_CARD_RUB:.2f} ₽)"
+    )
+
+
+# ---------- OpenAI & Рендер ----------
+
 def process_image_with_openai(image_bytes):
     """Отправляет фото в OpenAI Images Edit API с сжатием и автоповтором."""
     if not OPENAI_API_KEY:
         return image_bytes
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
-    # Уменьшаем слишком большие скрины, чтобы файл улетал мгновенно
     img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     png_buf = io.BytesIO()
     img.save(png_buf, format="PNG", optimize=True)
@@ -158,7 +203,7 @@ def process_image_with_openai(image_bytes):
                 headers=headers,
                 files=files,
                 data=data,
-                timeout=(30, 120),  # 30 сек на коннект, 120 сек на ответ
+                timeout=(30, 120),
             )
             if resp.ok:
                 res_json = resp.json()
@@ -314,8 +359,30 @@ def render_card(image_bytes, raw_text="", template_id_override=None, data_overri
 
 # ---------- Вспомогательные функции Telegram ----------
 
-def tg_send_message(chat_id, text):
-    requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=10)
+def tg_send_message(chat_id, text, parse_mode=None):
+    payload = {"chat_id": chat_id, "text": text}
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    try:
+        resp = requests.post(f"{TG_API}/sendMessage", json=payload, timeout=15)
+        if resp.ok:
+            return resp.json().get("result", {}).get("message_id")
+    except Exception:
+        pass
+    return None
+
+
+def tg_delete_message(chat_id, message_id):
+    if not message_id:
+        return
+    try:
+        requests.post(
+            f"{TG_API}/deleteMessage",
+            json={"chat_id": chat_id, "message_id": message_id},
+            timeout=15,
+        )
+    except Exception:
+        pass
 
 
 def tg_send_photo(chat_id, image_buf):
@@ -328,61 +395,98 @@ def tg_send_photo(chat_id, image_buf):
     )
 
 
+def tg_send_media_group(chat_id, image_bufs):
+    """Отправляет список BytesIO-картинок одним альбомом."""
+    media = []
+    files = {}
+    for i, buf in enumerate(image_bufs):
+        buf.seek(0)
+        name = f"photo_{i}"
+        files[name] = (f"card_{i}.png", buf, "image/png")
+        media.append({"type": "photo", "media": f"attach://{name}"})
+    requests.post(
+        f"{TG_API}/sendMediaGroup",
+        data={"chat_id": chat_id, "media": json.dumps(media)},
+        files=files,
+        timeout=90,
+    )
+
+
 def tg_download_file(file_id):
     info = requests.get(f"{TG_API}/getFile", params={"file_id": file_id}, timeout=15).json()
     file_path = info["result"]["file_path"]
     return requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}", timeout=30).content
 
 
-def process_telegram_photo(chat_id, file_id, caption, media_group_id):
+# ---------- Обработка одиночных фото и альбомов ----------
+
+def process_single_photo(chat_id, file_id, caption):
+    status_msg_id = None
     try:
-        cleanup_media_groups()
-        should_notify = False
-        raw_text = caption.strip()
-
-        if media_group_id:
-            if raw_text:
-                with MEDIA_GROUPS_LOCK:
-                    info = MEDIA_GROUPS.get(media_group_id, {"notified": False})
-                    if not info["notified"]:
-                        should_notify = True
-                        info["notified"] = True
-                    info["raw_text"] = raw_text
-                    info["ts"] = time.time()
-                    MEDIA_GROUPS[media_group_id] = info
-            else:
-                for _ in range(15):
-                    with MEDIA_GROUPS_LOCK:
-                        info = MEDIA_GROUPS.get(media_group_id)
-                        if info and info.get("raw_text"):
-                            raw_text = info["raw_text"]
-                            break
-                    time.sleep(0.1)
-        else:
-            should_notify = True
-
-        if should_notify:
-            status_text = (
-    "Принял в работу! Генерирую карточки... ⏳"
-    if media_group_id
-    else "Принял в работу! Генерирую карточку... ⏳"
-            )
-            tg_send_message(chat_id, status_text)
-
-        # 1. Скачиваем фото из Telegram
+        status_msg_id = tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
         raw_image_bytes = tg_download_file(file_id)
-
-        # 2. Прогоняем через OpenAI (вырезает товар + белый фон + слои 3D-печати)
         processed_bytes = process_image_with_openai(raw_image_bytes)
-
-        # 3. Вставляем в нужный шаблон и отправляем обратно
-        card_buf = render_card(processed_bytes, raw_text=raw_text)
+        card_buf = render_card(processed_bytes, raw_text=caption.strip())
         tg_send_photo(chat_id, card_buf)
+        record_stat(1)
     except Exception as e:
         tg_send_message(chat_id, f"Ошибка при генерации: {e}")
+    finally:
+        tg_delete_message(chat_id, status_msg_id)
 
 
-# ---------- Вебхук напрямую от Telegram (без Make.com) ----------
+def process_album_worker(chat_id, media_group_id):
+    status_msg_id = None
+    try:
+        # Ждём, пока Telegram дошлёт все фото альбома
+        while True:
+            time.sleep(1.5)
+            with MEDIA_GROUPS_LOCK:
+                info = MEDIA_GROUPS.get(media_group_id)
+                if not info:
+                    return
+                if time.time() - info["last_ts"] >= 1.5:
+                    files = list(info["files"])
+                    raw_text = info.get("raw_text", "")
+                    break
+
+        status_text = (
+            "Принял в работу! Генерирую карточки... ⏳"
+            if len(files) > 1
+            else "Принял в работу! Генерирую карточку... ⏳"
+        )
+        status_msg_id = tg_send_message(chat_id, status_text)
+
+        results = []
+        for file_id in files:
+            raw_image_bytes = tg_download_file(file_id)
+            processed_bytes = process_image_with_openai(raw_image_bytes)
+            card_buf = render_card(processed_bytes, raw_text=raw_text)
+            results.append(card_buf)
+
+        if len(results) == 1:
+            tg_send_photo(chat_id, results[0])
+        elif len(results) > 1:
+            tg_send_media_group(chat_id, results)
+
+        if results:
+            record_stat(len(results))
+    except Exception as e:
+        tg_send_message(chat_id, f"Ошибка при генерации: {e}")
+    finally:
+        tg_delete_message(chat_id, status_msg_id)
+        with MEDIA_GROUPS_LOCK:
+            MEDIA_GROUPS.pop(media_group_id, None)
+
+
+# ---------- Пинг для Render (чтобы не засыпал) ----------
+
+@app.route("/", methods=["GET"])
+def health():
+    return "ok", 200
+
+
+# ---------- Вебхук напрямую от Telegram ----------
 
 @app.route("/telegram", methods=["POST"])
 def telegram_webhook():
@@ -392,18 +496,51 @@ def telegram_webhook():
     update = request.json or {}
     msg = update.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
-    photos = msg.get("photo")
+    if not chat_id:
+        return "ok", 200
 
-    if chat_id and photos:
+    # Команда статистики /stats
+    text_cmd = (msg.get("text") or "").strip()
+    if text_cmd == "/stats":
+        tg_send_message(chat_id, get_stats_text(), parse_mode="HTML")
+        return "ok", 200
+
+    photos = msg.get("photo")
+    if photos:
         file_id = photos[-1]["file_id"]
         caption = msg.get("caption") or ""
         media_group_id = str(msg.get("media_group_id") or "").strip()
 
-        threading.Thread(
-            target=process_telegram_photo,
-            args=(chat_id, file_id, caption, media_group_id),
-            daemon=True,
-        ).start()
+        if media_group_id:
+            cleanup_media_groups()
+            start_worker = False
+            with MEDIA_GROUPS_LOCK:
+                if media_group_id not in MEDIA_GROUPS:
+                    MEDIA_GROUPS[media_group_id] = {
+                        "files": [file_id],
+                        "raw_text": caption.strip(),
+                        "ts": time.time(),
+                        "last_ts": time.time(),
+                    }
+                    start_worker = True
+                else:
+                    MEDIA_GROUPS[media_group_id]["files"].append(file_id)
+                    if caption.strip():
+                        MEDIA_GROUPS[media_group_id]["raw_text"] = caption.strip()
+                    MEDIA_GROUPS[media_group_id]["last_ts"] = time.time()
+
+            if start_worker:
+                threading.Thread(
+                    target=process_album_worker,
+                    args=(chat_id, media_group_id),
+                    daemon=True,
+                ).start()
+        else:
+            threading.Thread(
+                target=process_single_photo,
+                args=(chat_id, file_id, caption),
+                daemon=True,
+            ).start()
 
     return "ok", 200
 
@@ -420,7 +557,7 @@ def generate():
 
     if raw_text and media_group_id:
         with MEDIA_GROUPS_LOCK:
-            MEDIA_GROUPS[media_group_id] = {"raw_text": raw_text, "notified": True, "ts": time.time()}
+            MEDIA_GROUPS[media_group_id] = {"raw_text": raw_text, "files": [], "ts": time.time(), "last_ts": time.time()}
     elif not raw_text and media_group_id:
         with MEDIA_GROUPS_LOCK:
             info = MEDIA_GROUPS.get(media_group_id)
