@@ -142,6 +142,7 @@ def process_image_with_openai(image_bytes):
         "model": "gpt-image-2.5-flare",
         "prompt": IMAGE_EDIT_PROMPT,
         "size": "1024x1024",
+        "quality": "medium",
     }
 
     last_error = ""
