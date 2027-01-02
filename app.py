@@ -126,21 +126,17 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
 
 
 def process_image_with_openai(image_bytes):
-    """Отправляет фото в OpenAI Images Edit API: вырезает товар на белый фон и добавляет эффект 3D-печати."""
+    """Отправляет фото в OpenAI Images Edit API с автоповтором при ошибке 429."""
     if not OPENAI_API_KEY:
         return image_bytes
 
-    # Пересохраняем в PNG, чтобы OpenAI гарантированно принял формат
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     png_buf = io.BytesIO()
     img.save(png_buf, format="PNG")
-    png_buf.seek(0)
+    png_bytes = png_buf.getvalue()
 
     headers = {
         "Authorization": f"Bearer {OPENAI_API_KEY}"
-    }
-    files = {
-        "image": ("product.png", png_buf, "image/png")
     }
     data = {
         "model": "gpt-image-1",
@@ -148,22 +144,34 @@ def process_image_with_openai(image_bytes):
         "size": "1024x1024",
     }
 
-    resp = requests.post(
-        "https://api.openai.com/v1/images/edits",
-        headers=headers,
-        files=files,
-        data=data,
-        timeout=90,
-    )
-    resp.raise_for_status()
-    res_json = resp.json()
-    item = res_json["data"][0]
+    last_error = ""
+    for attempt in range(4):
+        files = {
+            "image": ("product.png", io.BytesIO(png_bytes), "image/png")
+        }
+        resp = requests.post(
+            "https://api.openai.com/v1/images/edits",
+            headers=headers,
+            files=files,
+            data=data,
+            timeout=90,
+        )
+        if resp.ok:
+            res_json = resp.json()
+            item = res_json["data"][0]
+            if "b64_json" in item:
+                return base64.b64decode(item["b64_json"])
+            elif "url" in item:
+                return requests.get(item["url"], timeout=30).content
+            return image_bytes
 
-    if "b64_json" in item:
-        return base64.b64decode(item["b64_json"])
-    elif "url" in item:
-        return requests.get(item["url"], timeout=30).content
-    return image_bytes
+        last_error = f"OpenAI {resp.status_code}: {resp.text}"
+        if resp.status_code == 429 and attempt < 3:
+            time.sleep(5 * (attempt + 1))  # ждем 5, 10, 15 секунд
+            continue
+        break
+
+    raise RuntimeError(last_error)
 
 
 def render_card(image_bytes, raw_text="", template_id_override=None, data_override=None):
