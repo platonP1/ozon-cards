@@ -400,13 +400,13 @@ def render_card(image_bytes, raw_text="", template_id_override=None, data_overri
 # ---------- Вспомогательные функции Telegram ----------
 
 def build_card_keyboard(token, is_template_2=False):
-    """Создаёт inline-кнопки под готовой карточкой."""
-    row1 = []
+    """Создаёт inline-кнопки под готовой карточкой (каждая на всю ширину)."""
+    rows = []
     if not is_template_2:
-        row1.append({"text": "2️⃣ Сделать доп. фото", "callback_data": f"t2:{token}"})
-    row1.append({"text": "✏️ Поменять текст", "callback_data": f"edit:{token}"})
-    row2 = [{"text": "🔄 Перегенерировать", "callback_data": f"regen:{token}"}]
-    return {"inline_keyboard": [row1, row2]}
+        rows.append([{"text": "2️⃣   Сделать доп. фото (0 ₽)", "callback_data": f"t2:{token}"}])
+    rows.append([{"text": "✏️   Поменять текст (0 ₽)", "callback_data": f"edit:{token}"}])
+    rows.append([{"text": "🔄   Перегенерировать (2.50 ₽)", "callback_data": f"regen:{token}"}])
+    return {"inline_keyboard": rows}
 
 
 def tg_send_message(chat_id, text, parse_mode=None):
