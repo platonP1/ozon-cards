@@ -126,30 +126,30 @@ badge
     draw = ImageDraw.Draw(base)
 
     if image_url:
-    product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-    product = trim_white(product, tol=15, pad=45)
+        resp = requests.get(image_url, timeout=15)
+        product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        product = trim_white(product, tol=15, pad=45)
 
+        if template_id == "2":
+            # Шаблон 2: крупно по центру на всю рамку
+            max_w = int(W * 0.80)
+            max_h = int(H * 0.80)
+        else:
+            # Шаблон 1: как было раньше
+            max_w = int(W * 0.82)
+            max_h = int(H * 0.41)
+
+        ratio = min(max_w / product.width, max_h / product.height)
+        new_size = (int(product.width * ratio), int(product.height * ratio))
+        product = product.resize(new_size, Image.Resampling.LANCZOS)
+        product = feather_edges(product, margin=28)
+        px = (W - product.width) // 2
+        if template_id == "2":
+            py = (H - product.height) // 2
+        else:
+            py = int(H * 0.35) + (max_h - product.height) // 2
+        base.paste(product, (px, py), product)
     if template_id == "2":
-        # Шаблон 2: крупно по центру на всю рамку
-        max_w = int(W * 0.80)
-        max_h = int(H * 0.80)
-    else:
-        # Шаблон 1: как было раньше
-        max_w = int(W * 0.82)
-        max_h = int(H * 0.41)
-
-    ratio = min(max_w / product.width, max_h / product.height)
-    new_size = (int(product.width * ratio), int(product.height * ratio))
-    product = product.resize(new_size, Image.Resampling.LANCZOS)
-    product = feather_edges(product, margin=28)
-  px = (W - product.width) // 2
-    if template_id == "2":
-        py = (H - product.height) // 2
-    else:
-        py = int(H * 0.35) + (max_h - product.height) // 2
-    base.paste(product, (px, py), product)
-
-if template_id == "2":
     buf = io.BytesIO()
     base.convert("RGB").save(buf, format="JPEG", quality=95)
     buf.seek(0)
