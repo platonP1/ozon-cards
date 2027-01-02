@@ -126,13 +126,15 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
 
 
 def process_image_with_openai(image_bytes):
-    """Отправляет фото в OpenAI Images Edit API с автоповтором при ошибке 429."""
+    """Отправляет фото в OpenAI Images Edit API с сжатием и автоповтором."""
     if not OPENAI_API_KEY:
         return image_bytes
 
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+    # Уменьшаем слишком большие скрины, чтобы файл улетал мгновенно
+    img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     png_buf = io.BytesIO()
-    img.save(png_buf, format="PNG")
+    img.save(png_buf, format="PNG", optimize=True)
     png_bytes = png_buf.getvalue()
 
     headers = {
@@ -147,30 +149,36 @@ def process_image_with_openai(image_bytes):
 
     last_error = ""
     for attempt in range(4):
-        files = {
-            "image": ("product.png", io.BytesIO(png_bytes), "image/png")
-        }
-        resp = requests.post(
-            "https://api.openai.com/v1/images/edits",
-            headers=headers,
-            files=files,
-            data=data,
-            timeout=90,
-        )
-        if resp.ok:
-            res_json = resp.json()
-            item = res_json["data"][0]
-            if "b64_json" in item:
-                return base64.b64decode(item["b64_json"])
-            elif "url" in item:
-                return requests.get(item["url"], timeout=30).content
-            return image_bytes
+        try:
+            files = {
+                "image": ("product.png", io.BytesIO(png_bytes), "image/png")
+            }
+            resp = requests.post(
+                "https://api.openai.com/v1/images/edits",
+                headers=headers,
+                files=files,
+                data=data,
+                timeout=(30, 120),  # 30 сек на коннект, 120 сек на ответ
+            )
+            if resp.ok:
+                res_json = resp.json()
+                item = res_json["data"][0]
+                if "b64_json" in item:
+                    return base64.b64decode(item["b64_json"])
+                elif "url" in item:
+                    return requests.get(item["url"], timeout=30).content
+                return image_bytes
 
-        last_error = f"OpenAI {resp.status_code}: {resp.text}"
-        if resp.status_code == 429 and attempt < 3:
-            time.sleep(5 * (attempt + 1))  # ждем 5, 10, 15 секунд
-            continue
-        break
+            last_error = f"OpenAI {resp.status_code}: {resp.text}"
+            if resp.status_code == 429 and attempt < 3:
+                time.sleep(5 * (attempt + 1))
+                continue
+            break
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            last_error = f"Сетевой сбой: {e}"
+            if attempt < 3:
+                time.sleep(3)
+                continue
 
     raise RuntimeError(last_error)
 
@@ -316,7 +324,7 @@ def tg_send_photo(chat_id, image_buf):
         f"{TG_API}/sendPhoto",
         data={"chat_id": chat_id},
         files={"photo": ("card.png", image_buf, "image/png")},
-        timeout=30,
+        timeout=60,
     )
 
 
