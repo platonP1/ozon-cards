@@ -1,10 +1,16 @@
 import io
+import os
 import time
+import threading
 import requests
 from flask import Flask, request, send_file
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
 
 app = Flask(__name__)
+
+# Настройки из переменных окружения на Render
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 TEMPLATE_PATH = "template.jpg"
 TEMPLATE_2_PATH = "template_2.jpg"
@@ -12,16 +18,19 @@ CHECK_ICON_PATH = "check.png"
 FONT_BOLD = "font_bold.ttf"
 FONT_REG = "font_regular.ttf"
 
-# Бесплатное хранение альбомов прямо в памяти: {media_group_id: (template_id, timestamp)}
+# Память для альбомов:
+# {media_group_id: {"raw_text": str, "template_id": str, "notified": bool, "ts": float}}
 MEDIA_GROUPS = {}
+MEDIA_GROUPS_LOCK = threading.Lock()
 MEDIA_GROUP_TTL = 300  # 5 минут
 
 
 def cleanup_media_groups():
     now = time.time()
-    expired = [k for k, (_, ts) in MEDIA_GROUPS.items() if now - ts > MEDIA_GROUP_TTL]
-    for k in expired:
-        del MEDIA_GROUPS[k]
+    with MEDIA_GROUPS_LOCK:
+        expired = [k for k, v in MEDIA_GROUPS.items() if now - v["ts"] > MEDIA_GROUP_TTL]
+        for k in expired:
+            del MEDIA_GROUPS[k]
 
 
 def load_font(path, size):
@@ -105,14 +114,8 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
     return font, wrap_text_px(draw, text, font, max_width)[:2], min_size
 
 
-@app.route("/generate", methods=["POST"])
-def generate():
-    cleanup_media_groups()
-    data = request.json or {}
-    image_url = data.get("image_url")
-    raw_text = data.get("raw_text", "").strip()
-    media_group_id = str(data.get("media_group_id", "")).strip()
-
+def render_card(image_bytes, raw_text="", template_id_override=None, data_override=None):
+    data = data_override or {}
     if raw_text:
         lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
         template_id = lines[0] if len(lines) > 0 else "1"
@@ -123,15 +126,8 @@ def generate():
         b3          = lines[5] if len(lines) > 5 else ""
         badge_raw   = lines[6] if len(lines) > 6 else "1 шт."
         badge       = badge_raw if badge_raw.lower().startswith("комплект") else f"Комплект: {badge_raw}"
-        # Запоминаем шаблон для всего альбома
-        if media_group_id:
-            MEDIA_GROUPS[media_group_id] = (template_id, time.time())
     else:
-        # Если это 2-я, 3-я... фотка альбома без текста — берём шаблон из памяти
-        if media_group_id and media_group_id in MEDIA_GROUPS:
-            template_id = MEDIA_GROUPS[media_group_id][0]
-        else:
-            template_id = str(data.get("template_id", "1")).strip()
+        template_id = str(template_id_override or data.get("template_id", "1")).strip()
         title       = data.get("title", "").upper().strip()
         subtitle    = data.get("subtitle", "").strip()
         b1          = data.get("bullet_1", "")
@@ -154,24 +150,20 @@ def generate():
     W, H = base.size
     draw = ImageDraw.Draw(base)
 
-    if image_url:
-        resp = requests.get(image_url, timeout=15)
-        product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+    if image_bytes:
+        product = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
         product = trim_white(product, tol=15, pad=45)
 
         if template_id == "2":
-            # Шаблон 2: крупно по центру, но без лишнего растягивания в мыло
             max_w = int(W * 0.80)
             max_h = int(H * 0.80)
         else:
-            # Шаблон 1: как было раньше
             max_w = int(W * 0.82)
             max_h = int(H * 0.41)
 
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
-        # Добавляем резкости, чтобы слои 3D-печати и грани были чёткими
         product = product.filter(ImageFilter.UnsharpMask(radius=1.5, percent=160, threshold=2))
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
@@ -187,10 +179,10 @@ def generate():
         crop_px = 4
         base = base.crop((crop_px, crop_px, W - crop_px, H - crop_px))
         base = base.resize((1200, 1600), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        base.convert("RGB").save(buf, format="PNG", quality=95)
-        buf.seek(0)
-        return send_file(buf, mimetype="image/png", download_name="card.png")
+        out = io.BytesIO()
+        base.convert("RGB").save(out, format="PNG", quality=95)
+        out.seek(0)
+        return out
 
     f_title = load_font(FONT_BOLD, int(W * 0.068))
     f_sub = load_font(FONT_REG, int(W * 0.044))
@@ -248,7 +240,122 @@ def generate():
     out = io.BytesIO()
     base.convert("RGB").save(out, format="PNG", quality=95)
     out.seek(0)
-    return send_file(out, mimetype="image/png", download_name="card.png")
+    return out
+
+
+# ---------- Вспомогательные функции Telegram ----------
+
+def tg_send_message(chat_id, text):
+    requests.post(f"{TG_API}/sendMessage", json={"chat_id": chat_id, "text": text}, timeout=10)
+
+
+def tg_send_photo(chat_id, image_buf):
+    image_buf.seek(0)
+    requests.post(
+        f"{TG_API}/sendPhoto",
+        data={"chat_id": chat_id},
+        files={"photo": ("card.png", image_buf, "image/png")},
+        timeout=30,
+    )
+
+
+def tg_download_file(file_id):
+    info = requests.get(f"{TG_API}/getFile", params={"file_id": file_id}, timeout=15).json()
+    file_path = info["result"]["file_path"]
+    return requests.get(f"https://api.telegram.org/file/bot{TELEGRAM_TOKEN}/{file_path}", timeout=30).content
+
+
+def process_telegram_photo(chat_id, file_id, caption, media_group_id):
+    try:
+        cleanup_media_groups()
+        should_notify = False
+        raw_text = caption.strip()
+
+        if media_group_id:
+            if raw_text:
+                # Это первая фотка с подписью (например, "2") — запоминаем сразу
+                with MEDIA_GROUPS_LOCK:
+                    info = MEDIA_GROUPS.get(media_group_id, {"notified": False})
+                    if not info["notified"]:
+                        should_notify = True
+                        info["notified"] = True
+                    info["raw_text"] = raw_text
+                    info["ts"] = time.time()
+                    MEDIA_GROUPS[media_group_id] = info
+            else:
+                # Фотка без подписи: ждём до 1.5 сек, вдруг первая фотка ещё не успела записаться
+                for _ in range(15):
+                    with MEDIA_GROUPS_LOCK:
+                        info = MEDIA_GROUPS.get(media_group_id)
+                        if info and info.get("raw_text"):
+                            raw_text = info["raw_text"]
+                            break
+                    time.sleep(0.1)
+        else:
+            # Обычная одиночная фотка
+            should_notify = True
+
+        # Уведомление шлётся СТРОГО 1 РАЗ на весь альбом или на 1 фотку
+        if should_notify:
+            tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
+
+        image_bytes = tg_download_file(file_id)
+        card_buf = render_card(image_bytes, raw_text=raw_text)
+        tg_send_photo(chat_id, card_buf)
+    except Exception as e:
+        tg_send_message(chat_id, f"Ошибка при генерации: {e}")
+
+
+# ---------- Вебхук напрямую от Telegram (без Make.com) ----------
+
+@app.route("/telegram", methods=["POST"])
+def telegram_webhook():
+    if not TELEGRAM_TOKEN:
+        return "TELEGRAM_TOKEN is not set", 500
+
+    update = request.json or {}
+    msg = update.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    photos = msg.get("photo")
+
+    if chat_id and photos:
+        # Берём самое большое фото из массива Telegram
+        file_id = photos[-1]["file_id"]
+        caption = msg.get("caption") or ""
+        media_group_id = str(msg.get("media_group_id") or "").strip()
+
+        # Запускаем в фоне, чтобы Telegram мгновенно получил 200 OK
+        threading.Thread(
+            target=process_telegram_photo,
+            args=(chat_id, file_id, caption, media_group_id),
+            daemon=True,
+        ).start()
+
+    return "ok", 200
+
+
+# ---------- Старый эндпоинт /generate оставлен на всякий случай ----------
+
+@app.route("/generate", methods=["POST"])
+def generate():
+    cleanup_media_groups()
+    data = request.json or {}
+    image_url = data.get("image_url")
+    raw_text = data.get("raw_text", "").strip()
+    media_group_id = str(data.get("media_group_id", "")).strip()
+
+    if raw_text and media_group_id:
+        with MEDIA_GROUPS_LOCK:
+            MEDIA_GROUPS[media_group_id] = {"raw_text": raw_text, "notified": True, "ts": time.time()}
+    elif not raw_text and media_group_id:
+        with MEDIA_GROUPS_LOCK:
+            info = MEDIA_GROUPS.get(media_group_id)
+            if info and info.get("raw_text"):
+                raw_text = info["raw_text"]
+
+    image_bytes = requests.get(image_url, timeout=15).content if image_url else None
+    card_buf = render_card(image_bytes, raw_text=raw_text, data_override=data)
+    return send_file(card_buf, mimetype="image/png", download_name="card.png")
 
 
 if __name__ == "__main__":
