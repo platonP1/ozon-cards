@@ -408,7 +408,7 @@ def tg_send_media_group(chat_id, image_bufs):
         f"{TG_API}/sendMediaGroup",
         data={"chat_id": chat_id, "media": json.dumps(media)},
         files=files,
-        timeout=90,
+        timeout=180,
     )
 
 
