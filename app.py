@@ -53,7 +53,6 @@ CARD_CACHE_TTL = 1800  # 30 минут
 
 # Состояние ожидания нового текста (когда нажал «Поменять текст»)
 PENDING_EDIT = {}
-LAST_TEXT = {}
 
 
 def cleanup_media_groups():
@@ -208,65 +207,6 @@ def get_stats_text():
         f"• За месяц: <b>{month_count}</b> шт. (~{month_count * PRICE_PER_CARD_RUB:.2f} ₽)\n"
         f"• Всего: <b>{total_count}</b> шт. (~{total_count * PRICE_PER_CARD_RUB:.2f} ₽)"
     )
-
-
-# ---------- Автогенерация текста (gpt-4o-mini) ----------
-
-def generate_card_text(short_desc):
-    """Превращает короткую фразу в готовые 7 строк для шаблона 1."""
-    if not OPENAI_API_KEY:
-        return f"1\n{short_desc}\n3D-печать\nПрочный пластик\nТочная геометрия\nСделано в России\n1 шт."
-
-    prompt = (
-        "Ты маркетолог Ozon для студии 3D-печати Factory_3D. "
-        "По короткому названию товара верни РОВНО 7 строк БЕЗ нумерации, БЕЗ кавычек и БЕЗ галочек:\n"
-        "1) Цифра 1\n"
-        "2) Короткий продающий заголовок (2-4 слова)\n"
-        "3) Подзаголовок (2-4 слова, например материал/назначение)\n"
-        "4) Преимущество 1 (2-3 слова)\n"
-        "5) Преимущество 2 (2-3 слова)\n"
-        "6) Преимущество 3 (2-3 слова)\n"
-        "7) Комплект (например: 1 шт.)\n"
-        f"Товар: {short_desc}"
-    )
-    try:
-        resp = requests.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
-            json={
-                "model": "gpt-4o-mini",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.6,
-                "max_tokens": 180,
-            },
-            timeout=20,
-        )
-        if resp.ok:
-            text = resp.json()["choices"][0]["message"]["content"].strip()
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            if len(lines) >= 6:
-                lines[0] = "1"
-                return "\n".join(lines[:7])
-    except Exception:
-        pass
-    return f"1\n{short_desc}\nПрочный пластик\nУдобная форма\nНадежная фиксация\n3D-печать\n1 шт."
-
-
-def resolve_raw_text(caption):
-    """Определяет: использовать готовые 6-7 строк, шаблон 2 или сгенерировать текст по короткой фразе."""
-    text = (caption or "").strip()
-    if not text:
-        return "2"
-    if text == "2":
-        return "2"
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) >= 3:
-        return text
-    # Короткая фраза (1-2 строки) -> автогенерация через gpt-4o-mini
-    clean_desc = text.lstrip("1").strip() if text.startswith("1 ") else text
-    if not clean_desc or clean_desc == "1":
-        return "1\nТОВАР\nПрочный пластик\nТочная подгонка\nУдобство в деле\n3D-печать\n1 шт."
-    return generate_card_text(clean_desc)
 
 
 # ---------- OpenAI & Рендер ----------
@@ -547,16 +487,15 @@ def process_single_photo(chat_id, file_id, caption):
     status_msg_id = None
     try:
         status_msg_id = tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
-        final_text = resolve_raw_text(caption)
-        if final_text != "2":
-            LAST_TEXT[chat_id] = final_text
+        final_text = caption.strip()
 
         raw_image_bytes = tg_download_file(file_id)
         processed_bytes = process_image_with_openai(raw_image_bytes)
         card_buf = render_card(processed_bytes, raw_text=final_text)
 
         token = save_card_cache(chat_id, raw_image_bytes, processed_bytes, final_text)
-        is_t2 = final_text.strip().splitlines()[0].strip() == "2"
+        lines = [line.strip() for line in final_text.splitlines() if line.strip()]
+        is_t2 = bool(lines and lines[0] == "2")
         tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(token, is_template_2=is_t2))
         record_stat(1)
     except Exception as e:
@@ -583,7 +522,7 @@ def process_album_worker(chat_id, media_group_id):
                     return
                 if time.time() - info["last_ts"] >= 1.5:
                     files = list(info["files"])
-                    caption = info.get("raw_text", "")
+                    final_text = info.get("raw_text", "").strip()
                     break
 
         status_text = (
@@ -592,10 +531,6 @@ def process_album_worker(chat_id, media_group_id):
             else "Принял в работу! Генерирую карточку... ⏳"
         )
         status_msg_id = tg_send_message(chat_id, status_text)
-
-        final_text = resolve_raw_text(caption)
-        if final_text != "2":
-            LAST_TEXT[chat_id] = final_text
 
         # Параллельная генерация альбома (в 3-4 раза быстрее!)
         with ThreadPoolExecutor(max_workers=min(4, len(files))) as executor:
@@ -630,7 +565,8 @@ def handle_regenerate(chat_id, token):
         card_buf = render_card(processed_bytes, raw_text=raw_text)
 
         new_token = save_card_cache(chat_id, cached["raw_bytes"], processed_bytes, raw_text)
-        is_t2 = raw_text.strip().splitlines()[0].strip() == "2"
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        is_t2 = bool(lines and lines[0] == "2")
         tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(new_token, is_template_2=is_t2))
         record_stat(1)
     except Exception as e:
@@ -687,7 +623,7 @@ def telegram_webhook():
                 tg_answer_callback(cb_id)
                 tg_send_message(
                     chat_id,
-                    "✏️ Пришли новый текст (короткую фразу или 6–7 строк) — пересоберу карточку бесплатно за секунду:",
+                    "✏️ Пришли свой текст в нужном формате (6–7 строк) — пересоберу карточку бесплатно за секунду:",
                 )
                 return "ok", 200
 
@@ -721,8 +657,7 @@ def telegram_webhook():
         tg_send_message(
             chat_id,
             "<b>Как пользоваться ботом:</b>\n\n"
-            "• <b>Автотекст:</b> кинь фото + короткую фразу (например: <code>подставка xbox</code>) — бот сам придумает текст.\n"
-            "• <b>Свой текст (шаблон 1):</b>\n"
+            "• <b>Обложка (шаблон 1):</b>\n"
             "<code>1\nЗаголовок\nПодзаголовок\nБуллит 1\nБуллит 2\nБуллит 3\n1 шт.</code>\n"
             "• <b>Доп. фото (шаблон 2):</b> кинь фото с цифрой <code>2</code> (или нажми кнопку под обложкой — бесплатно!).\n\n"
             "• <b>/stats</b> — статистика и расходы в рублях.",
@@ -737,12 +672,11 @@ def telegram_webhook():
         if not cached:
             tg_send_message(chat_id, "⚠️ Карточка уже устарела в памяти — скинь фото заново.")
             return "ok", 200
-        new_raw_text = resolve_raw_text(text_cmd)
-        if new_raw_text != "2":
-            LAST_TEXT[chat_id] = new_raw_text
+        new_raw_text = text_cmd.strip()
         card_buf = render_card(cached["processed_bytes"], raw_text=new_raw_text)
         new_token = save_card_cache(chat_id, cached["raw_bytes"], cached["processed_bytes"], new_raw_text)
-        is_t2 = new_raw_text.strip().splitlines()[0].strip() == "2"
+        lines = [line.strip() for line in new_raw_text.splitlines() if line.strip()]
+        is_t2 = bool(lines and lines[0] == "2")
         tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(new_token, is_template_2=is_t2))
         return "ok", 200
 
