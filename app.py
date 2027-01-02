@@ -362,7 +362,12 @@ def process_telegram_photo(chat_id, file_id, caption, media_group_id):
             should_notify = True
 
         if should_notify:
-            tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
+            status_text = (
+    "Принял в работу! Генерирую карточки... ⏳"
+    if media_group_id
+    else "Принял в работу! Генерирую карточку... ⏳"
+            )
+            tg_send_message(chat_id, status_text)
 
         # 1. Скачиваем фото из Telegram
         raw_image_bytes = tg_download_file(file_id)
