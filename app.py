@@ -53,6 +53,9 @@ CARD_CACHE_TTL = 1800  # 30 минут
 
 # Состояние ожидания нового текста (когда нажал «Поменять текст»)
 PENDING_EDIT = {}
+# Состояние защиты от фото без подписи
+PENDING_NO_CAPTION = {}  # {token: {"files": [...], "ts": ...}}
+PENDING_T1_TEXT = {}     # {chat_id: {"files": [...]}}
 
 
 def cleanup_media_groups():
@@ -403,9 +406,9 @@ def build_card_keyboard(token, is_template_2=False):
     """Создаёт inline-кнопки под готовой карточкой (каждая на всю ширину)."""
     rows = []
     if not is_template_2:
-        rows.append([{"text": "2️⃣   Сделать доп. фото (0 ₽)", "callback_data": f"t2:{token}"}])
-    rows.append([{"text": "✏️   Поменять текст (0 ₽)", "callback_data": f"edit:{token}"}])
-    rows.append([{"text": "🔄   Перегенерировать (2.50 ₽)", "callback_data": f"regen:{token}"}])
+        rows.append([{"text": "2️⃣ Сделать доп. фото (0 ₽)", "callback_data": f"t2:{token}"}])
+    rows.append([{"text": "✏️ Поменять текст (0 ₽)", "callback_data": f"edit:{token}"}])
+    rows.append([{"text": "🔄 Перегенерировать (2.50 ₽)", "callback_data": f"regen:{token}"}])
     return {"inline_keyboard": rows}
 
 
@@ -627,6 +630,44 @@ def telegram_webhook():
                 )
                 return "ok", 200
 
+            if action in ("pick1", "pick2"):
+                pending = PENDING_NO_CAPTION.pop(token, None)
+                if not pending:
+                    tg_answer_callback(cb_id, "Фото устарело, скинь заново")
+                    return "ok", 200
+                files = pending["files"]
+                if action == "pick2":
+                    tg_answer_callback(cb_id, "Запускаю шаблон 2...")
+                    if len(files) == 1:
+                        threading.Thread(
+                            target=process_single_photo,
+                            args=(chat_id, files[0], "2"),
+                            daemon=True,
+                        ).start()
+                    else:
+                        mg_id = uuid.uuid4().hex[:10]
+                        with MEDIA_GROUPS_LOCK:
+                            MEDIA_GROUPS[mg_id] = {
+                                "files": files,
+                                "raw_text": "2",
+                                "ts": time.time(),
+                                "last_ts": time.time() - 5,
+                            }
+                        threading.Thread(
+                            target=process_album_worker,
+                            args=(chat_id, mg_id),
+                            daemon=True,
+                        ).start()
+                    return "ok", 200
+                else:
+                    PENDING_T1_TEXT[chat_id] = {"files": files}
+                    tg_answer_callback(cb_id)
+                    tg_send_message(
+                        chat_id,
+                        "Пришли текст для эскиза 1 (строки: 1, заголовок, подзаголовок, буллиты, комплект):",
+                    )
+                    return "ok", 200
+
             if action == "regen":
                 tg_answer_callback(cb_id, "Запускаю перегенерацию...")
                 threading.Thread(
@@ -680,6 +721,33 @@ def telegram_webhook():
         tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(new_token, is_template_2=is_t2))
         return "ok", 200
 
+    # Если выбрали эскиз 1 для фото без подписи — ждём текст
+    if text_cmd and chat_id in PENDING_T1_TEXT and not msg.get("photo"):
+        files = PENDING_T1_TEXT.pop(chat_id)["files"]
+        if not text_cmd.splitlines()[0].strip().startswith("1"):
+            text_cmd = "1\n" + text_cmd
+        if len(files) == 1:
+            threading.Thread(
+                target=process_single_photo,
+                args=(chat_id, files[0], text_cmd),
+                daemon=True,
+            ).start()
+        else:
+            mg_id = uuid.uuid4().hex[:10]
+            with MEDIA_GROUPS_LOCK:
+                MEDIA_GROUPS[mg_id] = {
+                    "files": files,
+                    "raw_text": text_cmd,
+                    "ts": time.time(),
+                    "last_ts": time.time() - 5,
+                }
+            threading.Thread(
+                target=process_album_worker,
+                args=(chat_id, mg_id),
+                daemon=True,
+            ).start()
+        return "ok", 200
+
     # Фото (одиночное или альбом)
     photos = msg.get("photo")
     if photos:
@@ -712,6 +780,24 @@ def telegram_webhook():
                     daemon=True,
                 ).start()
         else:
+            if not caption.strip():
+                token = uuid.uuid4().hex[:10]
+                PENDING_NO_CAPTION[token] = {"files": [file_id], "ts": time.time()}
+                requests.post(
+                    f"{TG_API}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": "Выбери эскиз",
+                        "reply_markup": {
+                            "inline_keyboard": [[
+                                {"text": "1", "callback_data": f"pick1:{token}"},
+                                {"text": "2", "callback_data": f"pick2:{token}"},
+                            ]]
+                        },
+                    },
+                    timeout=15,
+                )
+                return "ok", 200
             threading.Thread(
                 target=process_single_photo,
                 args=(chat_id, file_id, caption),
