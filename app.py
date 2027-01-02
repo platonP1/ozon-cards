@@ -25,7 +25,7 @@ IMAGE_EDIT_PROMPT = (
     "Extract ONLY the main physical product from this image and remove everything else "
     "(remove phone screenshot UI, black bars, text, buttons, thumbnails, and original background). "
     "Place the isolated product centered on a pure solid white studio background (#FFFFFF) with a very soft natural contact shadow underneath. "
-    "Give the product surfaces a clean, realistic, sharp 3D-printed FDM plastic texture with fine, subtle horizontal layer lines. "
+    "Give the product surfaces a smooth, mostly clean matte plastic finish with only extremely faint, barely visible micro horizontal 3D-print layer lines (like ultra-precision 0.12mm layer height). Keep the texture veru soft and subtle, NOT rough, NOT deep ridges, NOT overly sharp. "
     "Keep the exact shape, proportions, colors, and viewing angle of the product. High clarity, studio product photography."
 )
 
@@ -225,7 +225,7 @@ def render_card(image_bytes, raw_text="", template_id_override=None, data_overri
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
-        product = product.filter(ImageFilter.UnsharpMask(radius=1.5, percent=160, threshold=2))
+        product = product.filter(ImageFilter.UnsharpMask(radius=1.5, percent=60, threshold=2))
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
 
