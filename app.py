@@ -3,8 +3,10 @@ import os
 import json
 import time
 import base64
+import uuid
 import threading
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 import requests
 from flask import Flask, request, send_file
 from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
@@ -15,6 +17,9 @@ app = Flask(__name__)
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 TG_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
+
+# Защита по Telegram ID (бот слушается только тебя)
+ALLOWED_CHAT_ID = 1990682027
 
 # Настройки вечной статистики (Google Таблица)
 STATS_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwsBj-q7sQz-AgMieoEQE_0z8JUF-h_4CCCv8zSi3vqKNZQAxLTQYKY6lP-4axPSmiH/exec"
@@ -31,7 +36,7 @@ IMAGE_EDIT_PROMPT = (
     "Extract ONLY the main physical product from this image and remove everything else "
     "(remove phone screenshot UI, black bars, text, buttons, thumbnails, and original background). "
     "Place the isolated product centered on a pure solid white studio background (#FFFFFF) with a very soft natural contact shadow underneath. "
-    "Give the product surfaces a smooth, mostly clean matte plastic finish with only extremely faint, barely visible micro horizontal 3D-print layer lines (like ultra-precision 0.12mm layer height). Keep the texture veru soft and subtle, NOT rough, NOT deep ridges, NOT overly sharp. "
+    "Give the product surfaces a smooth, mostly clean matte plastic finish with only extremely faint, barely visible micro horizontal 3D-print layer lines (like ultra-precision 0.12mm layer height). Keep the texture very soft and subtle, NOT rough, NOT deep ridges, NOT overly sharp. "
     "Keep the exact shape, proportions, colors, and viewing angle of the product. High clarity, studio product photography."
 )
 
@@ -40,6 +45,16 @@ MEDIA_GROUPS = {}
 MEDIA_GROUPS_LOCK = threading.Lock()
 MEDIA_GROUP_TTL = 300  # 5 минут
 
+# Кэш последних карточек для кнопок (бесплатное доп. фото, смена текста, перегенерация)
+CARD_CACHE = {}
+CARD_CACHE_LOCK = threading.Lock()
+CARD_CACHE_MAX = 15
+CARD_CACHE_TTL = 1800  # 30 минут
+
+# Состояние ожидания нового текста (когда нажал «Поменять текст»)
+PENDING_EDIT = {}
+LAST_TEXT = {}
+
 
 def cleanup_media_groups():
     now = time.time()
@@ -47,6 +62,32 @@ def cleanup_media_groups():
         expired = [k for k, v in MEDIA_GROUPS.items() if now - v["ts"] > MEDIA_GROUP_TTL]
         for k in expired:
             del MEDIA_GROUPS[k]
+
+
+def save_card_cache(chat_id, raw_bytes, processed_bytes, raw_text):
+    """Сохраняет исходник и вырезанную картинку для кнопок под карточкой."""
+    token = uuid.uuid4().hex[:10]
+    now = time.time()
+    with CARD_CACHE_LOCK:
+        expired = [k for k, v in CARD_CACHE.items() if now - v["ts"] > CARD_CACHE_TTL]
+        for k in expired:
+            del CARD_CACHE[k]
+        while len(CARD_CACHE) >= CARD_CACHE_MAX:
+            oldest_key = min(CARD_CACHE, key=lambda k: CARD_CACHE[k]["ts"])
+            del CARD_CACHE[oldest_key]
+        CARD_CACHE[token] = {
+            "chat_id": chat_id,
+            "raw_bytes": raw_bytes,
+            "processed_bytes": processed_bytes,
+            "raw_text": raw_text,
+            "ts": now,
+        }
+    return token
+
+
+def get_card_cache(token):
+    with CARD_CACHE_LOCK:
+        return CARD_CACHE.get(token)
 
 
 def load_font(path, size):
@@ -169,6 +210,65 @@ def get_stats_text():
     )
 
 
+# ---------- Автогенерация текста (gpt-4o-mini) ----------
+
+def generate_card_text(short_desc):
+    """Превращает короткую фразу в готовые 7 строк для шаблона 1."""
+    if not OPENAI_API_KEY:
+        return f"1\n{short_desc}\n3D-печать\nПрочный пластик\nТочная геометрия\nСделано в России\n1 шт."
+
+    prompt = (
+        "Ты маркетолог Ozon для студии 3D-печати Factory_3D. "
+        "По короткому названию товара верни РОВНО 7 строк БЕЗ нумерации, БЕЗ кавычек и БЕЗ галочек:\n"
+        "1) Цифра 1\n"
+        "2) Короткий продающий заголовок (2-4 слова)\n"
+        "3) Подзаголовок (2-4 слова, например материал/назначение)\n"
+        "4) Преимущество 1 (2-3 слова)\n"
+        "5) Преимущество 2 (2-3 слова)\n"
+        "6) Преимущество 3 (2-3 слова)\n"
+        "7) Комплект (например: 1 шт.)\n"
+        f"Товар: {short_desc}"
+    )
+    try:
+        resp = requests.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            json={
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.6,
+                "max_tokens": 180,
+            },
+            timeout=20,
+        )
+        if resp.ok:
+            text = resp.json()["choices"][0]["message"]["content"].strip()
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            if len(lines) >= 6:
+                lines[0] = "1"
+                return "\n".join(lines[:7])
+    except Exception:
+        pass
+    return f"1\n{short_desc}\nПрочный пластик\nУдобная форма\nНадежная фиксация\n3D-печать\n1 шт."
+
+
+def resolve_raw_text(caption):
+    """Определяет: использовать готовые 6-7 строк, шаблон 2 или сгенерировать текст по короткой фразе."""
+    text = (caption or "").strip()
+    if not text:
+        return "2"
+    if text == "2":
+        return "2"
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) >= 3:
+        return text
+    # Короткая фраза (1-2 строки) -> автогенерация через gpt-4o-mini
+    clean_desc = text.lstrip("1").strip() if text.startswith("1 ") else text
+    if not clean_desc or clean_desc == "1":
+        return "1\nТОВАР\nПрочный пластик\nТочная подгонка\nУдобство в деле\n3D-печать\n1 шт."
+    return generate_card_text(clean_desc)
+
+
 # ---------- OpenAI & Рендер ----------
 
 def process_image_with_openai(image_bytes):
@@ -232,7 +332,7 @@ def render_card(image_bytes, raw_text="", template_id_override=None, data_overri
     data = data_override or {}
     if raw_text:
         lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-        template_id = lines[0] if len(lines) > 0 else "1"
+        template_id = str(template_id_override) if template_id_override else (lines[0] if len(lines) > 0 else "1")
         title       = lines[1].upper() if len(lines) > 1 else ""
         subtitle    = lines[2] if len(lines) > 2 else ""
         b1          = lines[3] if len(lines) > 3 else ""
@@ -359,6 +459,16 @@ def render_card(image_bytes, raw_text="", template_id_override=None, data_overri
 
 # ---------- Вспомогательные функции Telegram ----------
 
+def build_card_keyboard(token, is_template_2=False):
+    """Создаёт inline-кнопки под готовой карточкой."""
+    row1 = []
+    if not is_template_2:
+        row1.append({"text": "2️⃣ Сделать доп. фото", "callback_data": f"t2:{token}"})
+    row1.append({"text": "✏️ Поменять текст", "callback_data": f"edit:{token}"})
+    row2 = [{"text": "🔄 Перегенерировать", "callback_data": f"regen:{token}"}]
+    return {"inline_keyboard": [row1, row2]}
+
+
 def tg_send_message(chat_id, text, parse_mode=None):
     payload = {"chat_id": chat_id, "text": text}
     if parse_mode:
@@ -385,13 +495,26 @@ def tg_delete_message(chat_id, message_id):
         pass
 
 
-def tg_send_photo(chat_id, image_buf):
+def tg_answer_callback(callback_query_id, text=None):
+    payload = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+    try:
+        requests.post(f"{TG_API}/answerCallbackQuery", json=payload, timeout=10)
+    except Exception:
+        pass
+
+
+def tg_send_photo(chat_id, image_buf, reply_markup=None):
     image_buf.seek(0)
+    data = {"chat_id": chat_id}
+    if reply_markup:
+        data["reply_markup"] = json.dumps(reply_markup)
     requests.post(
         f"{TG_API}/sendPhoto",
-        data={"chat_id": chat_id},
+        data=data,
         files={"photo": ("card.png", image_buf, "image/png")},
-        timeout=60,
+        timeout=90,
     )
 
 
@@ -424,15 +547,28 @@ def process_single_photo(chat_id, file_id, caption):
     status_msg_id = None
     try:
         status_msg_id = tg_send_message(chat_id, "Принял в работу! Генерирую карточку... ⏳")
+        final_text = resolve_raw_text(caption)
+        if final_text != "2":
+            LAST_TEXT[chat_id] = final_text
+
         raw_image_bytes = tg_download_file(file_id)
         processed_bytes = process_image_with_openai(raw_image_bytes)
-        card_buf = render_card(processed_bytes, raw_text=caption.strip())
-        tg_send_photo(chat_id, card_buf)
+        card_buf = render_card(processed_bytes, raw_text=final_text)
+
+        token = save_card_cache(chat_id, raw_image_bytes, processed_bytes, final_text)
+        is_t2 = final_text.strip().splitlines()[0].strip() == "2"
+        tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(token, is_template_2=is_t2))
         record_stat(1)
     except Exception as e:
         tg_send_message(chat_id, f"Ошибка при генерации: {e}")
     finally:
         tg_delete_message(chat_id, status_msg_id)
+
+
+def _process_one_album_item(file_id, raw_text):
+    raw_image_bytes = tg_download_file(file_id)
+    processed_bytes = process_image_with_openai(raw_image_bytes)
+    return render_card(processed_bytes, raw_text=raw_text)
 
 
 def process_album_worker(chat_id, media_group_id):
@@ -447,7 +583,7 @@ def process_album_worker(chat_id, media_group_id):
                     return
                 if time.time() - info["last_ts"] >= 1.5:
                     files = list(info["files"])
-                    raw_text = info.get("raw_text", "")
+                    caption = info.get("raw_text", "")
                     break
 
         status_text = (
@@ -457,12 +593,14 @@ def process_album_worker(chat_id, media_group_id):
         )
         status_msg_id = tg_send_message(chat_id, status_text)
 
-        results = []
-        for file_id in files:
-            raw_image_bytes = tg_download_file(file_id)
-            processed_bytes = process_image_with_openai(raw_image_bytes)
-            card_buf = render_card(processed_bytes, raw_text=raw_text)
-            results.append(card_buf)
+        final_text = resolve_raw_text(caption)
+        if final_text != "2":
+            LAST_TEXT[chat_id] = final_text
+
+        # Параллельная генерация альбома (в 3-4 раза быстрее!)
+        with ThreadPoolExecutor(max_workers=min(4, len(files))) as executor:
+            futures = [executor.submit(_process_one_album_item, fid, final_text) for fid in files]
+            results = [f.result() for f in futures]
 
         if len(results) == 1:
             tg_send_photo(chat_id, results[0])
@@ -477,6 +615,28 @@ def process_album_worker(chat_id, media_group_id):
         tg_delete_message(chat_id, status_msg_id)
         with MEDIA_GROUPS_LOCK:
             MEDIA_GROUPS.pop(media_group_id, None)
+
+
+def handle_regenerate(chat_id, token):
+    cached = get_card_cache(token)
+    if not cached:
+        tg_send_message(chat_id, "⚠️ Карточка уже устарела в памяти — просто скинь фото заново.")
+        return
+    status_msg_id = None
+    try:
+        status_msg_id = tg_send_message(chat_id, "Перегенерирую карточку... ⏳")
+        processed_bytes = process_image_with_openai(cached["raw_bytes"])
+        raw_text = cached["raw_text"]
+        card_buf = render_card(processed_bytes, raw_text=raw_text)
+
+        new_token = save_card_cache(chat_id, cached["raw_bytes"], processed_bytes, raw_text)
+        is_t2 = raw_text.strip().splitlines()[0].strip() == "2"
+        tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(new_token, is_template_2=is_t2))
+        record_stat(1)
+    except Exception as e:
+        tg_send_message(chat_id, f"Ошибка при перегенерации: {e}")
+    finally:
+        tg_delete_message(chat_id, status_msg_id)
 
 
 # ---------- Пинг для Render (чтобы не засыпал) ----------
@@ -494,17 +654,99 @@ def telegram_webhook():
         return "TELEGRAM_TOKEN is not set", 500
 
     update = request.json or {}
-    msg = update.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
-    if not chat_id:
+
+    # 1. Обработка нажатий на inline-кнопки
+    callback = update.get("callback_query")
+    if callback:
+        cb_id = callback.get("id")
+        chat_id = (callback.get("message") or {}).get("chat", {}).get("id")
+        data = callback.get("data") or ""
+
+        if chat_id != ALLOWED_CHAT_ID:
+            tg_answer_callback(cb_id, "Нет доступа")
+            return "ok", 200
+
+        if ":" in data:
+            action, token = data.split(":", 1)
+            cached = get_card_cache(token)
+
+            if action == "t2":
+                if not cached:
+                    tg_answer_callback(cb_id, "Карточка устарела, скинь фото заново")
+                    return "ok", 200
+                tg_answer_callback(cb_id, "Делаю доп. фото (0 ₽)!")
+                card_buf = render_card(cached["processed_bytes"], raw_text="2", template_id_override="2")
+                tg_send_photo(chat_id, card_buf)
+                return "ok", 200
+
+            if action == "edit":
+                if not cached:
+                    tg_answer_callback(cb_id, "Карточка устарела, скинь фото заново")
+                    return "ok", 200
+                PENDING_EDIT[chat_id] = token
+                tg_answer_callback(cb_id)
+                tg_send_message(
+                    chat_id,
+                    "✏️ Пришли новый текст (короткую фразу или 6–7 строк) — пересоберу карточку бесплатно за секунду:",
+                )
+                return "ok", 200
+
+            if action == "regen":
+                tg_answer_callback(cb_id, "Запускаю перегенерацию...")
+                threading.Thread(
+                    target=handle_regenerate,
+                    args=(chat_id, token),
+                    daemon=True,
+                ).start()
+                return "ok", 200
+
+        tg_answer_callback(cb_id)
         return "ok", 200
 
-    # Команда статистики /stats
+    # 2. Обработка обычных сообщений
+    msg = update.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    if not chat_id or chat_id != ALLOWED_CHAT_ID:
+        return "ok", 200
+
     text_cmd = (msg.get("text") or "").strip()
+
+    # Команда статистики /stats
     if text_cmd == "/stats":
         tg_send_message(chat_id, get_stats_text(), parse_mode="HTML")
         return "ok", 200
 
+    # Команда подсказки /help или /start
+    if text_cmd in ("/help", "/start"):
+        tg_send_message(
+            chat_id,
+            "<b>Как пользоваться ботом:</b>\n\n"
+            "• <b>Автотекст:</b> кинь фото + короткую фразу (например: <code>подставка xbox</code>) — бот сам придумает текст.\n"
+            "• <b>Свой текст (шаблон 1):</b>\n"
+            "<code>1\nЗаголовок\nПодзаголовок\nБуллит 1\nБуллит 2\nБуллит 3\n1 шт.</code>\n"
+            "• <b>Доп. фото (шаблон 2):</b> кинь фото с цифрой <code>2</code> (или нажми кнопку под обложкой — бесплатно!).\n\n"
+            "• <b>/stats</b> — статистика и расходы в рублях.",
+            parse_mode="HTML",
+        )
+        return "ok", 200
+
+    # Если ждём новый текст после нажатия кнопки «Поменять текст»
+    if text_cmd and chat_id in PENDING_EDIT and not msg.get("photo"):
+        token = PENDING_EDIT.pop(chat_id)
+        cached = get_card_cache(token)
+        if not cached:
+            tg_send_message(chat_id, "⚠️ Карточка уже устарела в памяти — скинь фото заново.")
+            return "ok", 200
+        new_raw_text = resolve_raw_text(text_cmd)
+        if new_raw_text != "2":
+            LAST_TEXT[chat_id] = new_raw_text
+        card_buf = render_card(cached["processed_bytes"], raw_text=new_raw_text)
+        new_token = save_card_cache(chat_id, cached["raw_bytes"], cached["processed_bytes"], new_raw_text)
+        is_t2 = new_raw_text.strip().splitlines()[0].strip() == "2"
+        tg_send_photo(chat_id, card_buf, reply_markup=build_card_keyboard(new_token, is_template_2=is_t2))
+        return "ok", 200
+
+    # Фото (одиночное или альбом)
     photos = msg.get("photo")
     if photos:
         file_id = photos[-1]["file_id"]
