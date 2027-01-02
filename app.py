@@ -1,7 +1,8 @@
 import io
+import time
 import requests
 from flask import Flask, request, send_file
-from PIL import Image, ImageDraw, ImageFont, ImageChops
+from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
 
 app = Flask(__name__)
 
@@ -10,6 +11,17 @@ TEMPLATE_2_PATH = "template_2.jpg"
 CHECK_ICON_PATH = "check.png"
 FONT_BOLD = "font_bold.ttf"
 FONT_REG = "font_regular.ttf"
+
+# Бесплатное хранение альбомов прямо в памяти: {media_group_id: (template_id, timestamp)}
+MEDIA_GROUPS = {}
+MEDIA_GROUP_TTL = 300  # 5 минут
+
+
+def cleanup_media_groups():
+    now = time.time()
+    expired = [k for k, (_, ts) in MEDIA_GROUPS.items() if now - ts > MEDIA_GROUP_TTL]
+    for k in expired:
+        del MEDIA_GROUPS[k]
 
 
 def load_font(path, size):
@@ -95,9 +107,11 @@ def fit_bullet_font_and_lines(draw, text, font_path, base_size, max_width):
 
 @app.route("/generate", methods=["POST"])
 def generate():
+    cleanup_media_groups()
     data = request.json or {}
     image_url = data.get("image_url")
     raw_text = data.get("raw_text", "").strip()
+    media_group_id = str(data.get("media_group_id", "")).strip()
 
     if raw_text:
         lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
@@ -109,8 +123,15 @@ def generate():
         b3          = lines[5] if len(lines) > 5 else ""
         badge_raw   = lines[6] if len(lines) > 6 else "1 шт."
         badge       = badge_raw if badge_raw.lower().startswith("комплект") else f"Комплект: {badge_raw}"
+        # Запоминаем шаблон для всего альбома
+        if media_group_id:
+            MEDIA_GROUPS[media_group_id] = (template_id, time.time())
     else:
-        template_id = str(data.get("template_id", "1")).strip()
+        # Если это 2-я, 3-я... фотка альбома без текста — берём шаблон из памяти
+        if media_group_id and media_group_id in MEDIA_GROUPS:
+            template_id = MEDIA_GROUPS[media_group_id][0]
+        else:
+            template_id = str(data.get("template_id", "1")).strip()
         title       = data.get("title", "").upper().strip()
         subtitle    = data.get("subtitle", "").strip()
         b1          = data.get("bullet_1", "")
@@ -139,7 +160,7 @@ def generate():
         product = trim_white(product, tol=15, pad=45)
 
         if template_id == "2":
-            # Шаблон 2: крупно по центру на всю рамку
+            # Шаблон 2: крупно по центру, но без лишнего растягивания в мыло
             max_w = int(W * 0.80)
             max_h = int(H * 0.80)
         else:
@@ -150,6 +171,8 @@ def generate():
         ratio = min(max_w / product.width, max_h / product.height)
         new_size = (int(product.width * ratio), int(product.height * ratio))
         product = product.resize(new_size, Image.Resampling.LANCZOS)
+        # Добавляем резкости, чтобы слои 3D-печати и грани были чёткими
+        product = product.filter(ImageFilter.UnsharpMask(radius=1.5, percent=160, threshold=2))
         product = feather_edges(product, margin=28)
         px = (W - product.width) // 2
 
