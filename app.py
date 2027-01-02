@@ -114,10 +114,10 @@ def generate():
         clean_bullet(b1),
         clean_bullet(b2),
         clean_bullet(b3),
-        badge
+badge
     ]
 
-  if template_id == "2":
+    if template_id == "2":
         base = Image.open("template_2.jpg").convert("RGBA")
     else:
         base = Image.open(TEMPLATE_PATH).convert("RGBA")
@@ -126,7 +126,6 @@ def generate():
     draw = ImageDraw.Draw(base)
 
     if image_url:
-    resp = requests.get(image_url, timeout=15)
     product = Image.open(io.BytesIO(resp.content)).convert("RGBA")
     product = trim_white(product, tol=15, pad=45)
 
