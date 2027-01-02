@@ -139,7 +139,7 @@ def process_image_with_openai(image_bytes):
         "Authorization": f"Bearer {OPENAI_API_KEY}"
     }
     data = {
-        "model": "gpt-image-1",
+        "model": "gpt-image-1-mini",
         "prompt": IMAGE_EDIT_PROMPT,
         "size": "1024x1024",
     }
