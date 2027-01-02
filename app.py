@@ -45,10 +45,10 @@ MEDIA_GROUPS = {}
 MEDIA_GROUPS_LOCK = threading.Lock()
 MEDIA_GROUP_TTL = 300  # 5 минут
 
-# Кэш последних карточек для кнопок (бесплатное доп. фото, смена текста, перегенерация)
+# Кэш последних карточек (уменьшен до 5, чтобы не забивать 512 МБ RAM на Render)
 CARD_CACHE = {}
 CARD_CACHE_LOCK = threading.Lock()
-CARD_CACHE_MAX = 15
+CARD_CACHE_MAX = 5
 CARD_CACHE_TTL = 1800  # 30 минут
 
 # Состояние ожидания нового текста (когда нажал «Поменять текст»)
@@ -407,7 +407,7 @@ def build_card_keyboard(token, is_template_2=False):
     rows = []
     if not is_template_2:
         rows.append([{"text": "2️⃣ Сделать доп. фото (0 ₽)", "callback_data": f"t2:{token}"}])
-    rows.append([{"text": "✏️ Поменять текст (0 ₽)", "callback_data": f"edit:{token}"}])
+        rows.append([{"text": "✏️ Поменять текст (0 ₽)", "callback_data": f"edit:{token}"}])
     rows.append([{"text": "🔄 Перегенерировать (2.50 ₽)", "callback_data": f"regen:{token}"}])
     return {"inline_keyboard": rows}
 
@@ -631,6 +631,8 @@ def telegram_webhook():
                 return "ok", 200
 
             if action in ("pick1", "pick2"):
+                # Удаляем сообщение «Выбери эскиз» с кнопками, чтобы не мешалось в чате
+                tg_delete_message(chat_id, (callback.get("message") or {}).get("message_id"))
                 pending = PENDING_NO_CAPTION.pop(token, None)
                 if not pending:
                     tg_answer_callback(cb_id, "Фото устарело, скинь заново")
